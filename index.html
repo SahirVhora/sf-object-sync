@@ -73,7 +73,12 @@
     .code-block .comment { color:#64748b; }
     .code-block .output { color:var(--gold); }
     @media (max-width:860px){ .hero,.grid2,.grid3,.grid4,.metrics{grid-template-columns:1fr} .wrap{padding:30px 16px} }
-  </style>
+  @media screen and (max-width: 700px) {
+  .grid2, .grid3 { grid-template-columns: minmax(0, 1fr); }
+  .card { min-width: 0; }
+  .code-block { overflow-x: auto; }
+}
+</style>
 </head>
 <body>
   <main class="wrap">
