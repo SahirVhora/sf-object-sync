@@ -4,6 +4,8 @@ Production-grade tool to synchronise SAP SuccessFactors Organisational Managemen
 
 Available as a **CLI**, **Python library**, and **Flask web UI**.
 
+[**Explore the object sync tool**](https://sahirvhora.github.io/sf-object-sync/)
+
 ## Supported Objects
 
 | Level | Canonical Name  | OData Entity Set     |
