@@ -12,8 +12,8 @@ Rules:
 
 import logging
 import re
-from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, Optional
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from .entity_config import EXCLUDED_FROM_POST, INFINITY_DATE_MS
 
@@ -25,15 +25,15 @@ INFINITY_DATE_STR = f"/Date({INFINITY_DATE_MS})/"
 def _odata_date_to_datetime_key(date_str: str) -> str:
     """Convert /Date(<ms>)/ → OData URI datetime key: 'YYYY-MM-DDTHH:MM:SS'."""
     ms = int(re.search(r"/Date\((-?\d+)", date_str).group(1))
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
     dt = epoch + timedelta(milliseconds=ms)
     return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _today_epoch_ms() -> int:
     """Return today's date at midnight UTC as epoch milliseconds."""
-    now = datetime.now(timezone.utc)
-    midnight = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    now = datetime.now(UTC)
+    midnight = datetime(now.year, now.month, now.day, tzinfo=UTC)
     return int(midnight.timestamp() * 1000)
 
 
@@ -42,7 +42,7 @@ def _today_date_str() -> str:
     return f"/Date({_today_epoch_ms()})/"
 
 
-def _optional(record: Dict[str, Any], field: str) -> Optional[str]:
+def _optional(record: dict[str, Any], field: str) -> str | None:
     """Return field value if non-null/non-empty, else None."""
     val = record.get(field)
     if val is None or str(val).strip() in ("", "null", "None"):
@@ -51,8 +51,8 @@ def _optional(record: Dict[str, Any], field: str) -> Optional[str]:
 
 
 def _copy_if_present(
-    payload: Dict[str, Any],
-    record: Dict[str, Any],
+    payload: dict[str, Any],
+    record: dict[str, Any],
     field: str,
 ) -> None:
     """Add *field* from *record* to *payload* only if non-null."""
@@ -68,15 +68,13 @@ def _is_excluded(field: str) -> bool:
     # Exclude any en_DEBUG locale variant
     if "_en_DEBUG" in field:
         return True
-    # Exclude OData metadata / navigation link keys
-    if field.startswith("__") or field == "__deferred":
-        return True
-    return False
+    # Exclude OData metadata / navigation link keys (including __deferred)
+    return field.startswith("__")
 
 
 def _copy_locale_fields(
-    payload: Dict[str, Any],
-    record: Dict[str, Any],
+    payload: dict[str, Any],
+    record: dict[str, Any],
     prefix: str,
 ) -> None:
     """
@@ -86,15 +84,14 @@ def _copy_locale_fields(
     (en_DEBUG, _localized, system fields).  This captures whatever locales
     the PRD instance actually has - no hard-coded locale list required.
     """
-#    for key in record:
-#        if key.startswith(f"{prefix}_") and not _is_excluded(key):
-#            # Skip the aggregated "_localized" pseudo-field (read-only)
-#            if key == f"{prefix}_localized":
-#                continue
-#            _copy_if_present(payload, record, key)
+    #    for key in record:
+    #        if key.startswith(f"{prefix}_") and not _is_excluded(key):
+    #            # Skip the aggregated "_localized" pseudo-field (read-only)
+    #            if key == f"{prefix}_localized":
+    #                continue
+    #            _copy_if_present(payload, record, key)
 
-
-    for field, value in record.items():
+    for field, _value in record.items():
         # Match locale-specific fields like name_en_US
         if not field.startswith(f"{prefix}_"):
             continue
@@ -107,16 +104,19 @@ def _copy_locale_fields(
             continue
 
         payload[field] = val
+
+
 # ---------------------------------------------------------------------------
 # Per-entity payload builders
 # ---------------------------------------------------------------------------
 
-def build_cust_SubDepartment(
-    record: Dict[str, Any],
+
+def build_cust_SubDepartment(  # noqa: N802
+    record: dict[str, Any],
     parent_dept_code: str,
-    parent_dept_start_date: Optional[str] = None,
-    base_url: Optional[str] = None,
-) -> Dict[str, Any]:
+    parent_dept_start_date: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
     """
     Build POST payload for cust_SubDepartment.
 
@@ -131,7 +131,7 @@ def build_cust_SubDepartment(
     # OData v2 rule: to link to an EXISTING entity without creating it, use __metadata.uri.
     if base_url and parent_dept_start_date:
         dt_key = _odata_date_to_datetime_key(parent_dept_start_date)
-        dept_nav: Dict[str, Any] = {
+        dept_nav: dict[str, Any] = {
             "__metadata": {
                 "uri": (
                     f"{base_url}/FODepartment("
@@ -143,7 +143,7 @@ def build_cust_SubDepartment(
     else:
         dept_nav = {"externalCode": parent_dept_code}
 
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "externalCode": record["externalCode"],
         # Use the PRD effectiveStartDate so Dev matches the source system exactly.
         "effectiveStartDate": record["effectiveStartDate"],
@@ -165,10 +165,10 @@ def build_cust_SubDepartment(
     return payload
 
 
-def build_FODepartment(
-    record: Dict[str, Any],
+def build_FODepartment(  # noqa: N802
+    record: dict[str, Any],
     parent_division_code: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Build POST payload for FODepartment.
 
@@ -176,7 +176,7 @@ def build_FODepartment(
     NOTE: 'parent' field in FODepartment is self-referencing - DO NOT use
     as Division link. Division is always cust_DivisionProp.
     """
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "externalCode": record["externalCode"],
         # Copy startDate from PRD so Dev matches source system exactly (e.g. 1900-01-01).
         "startDate": record["startDate"],
@@ -197,10 +197,10 @@ def build_FODepartment(
     return payload
 
 
-def build_FODivision(
-    record: Dict[str, Any],
+def build_FODivision(  # noqa: N802
+    record: dict[str, Any],
     parent_bu_code: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Build POST payload for FODivision.
 
@@ -208,7 +208,7 @@ def build_FODivision(
     NOTE: 'parent' in FODivision is self-referencing - DO NOT use as BU link.
     BU is always cust_BusinessUnitProp (REQUIRED by metadata).
     """
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "externalCode": record["externalCode"],
         # Copy startDate from PRD so Dev matches source system exactly.
         "startDate": record["startDate"],
@@ -227,10 +227,10 @@ def build_FODivision(
     return payload
 
 
-def build_FOBusinessUnit(
-    record: Dict[str, Any],
+def build_FOBusinessUnit(  # noqa: N802
+    record: dict[str, Any],
     parent_le_code: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Build POST payload for FOBusinessUnit.
 
@@ -238,7 +238,7 @@ def build_FOBusinessUnit(
     NOTE: cust_parentBusinessUnit is a BU-to-BU self-ref hierarchy field;
     it is separate from the Legal Entity link (cust_legalEntityProp).
     """
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "externalCode": record["externalCode"],
         # Copy startDate from PRD so Dev matches source system exactly.
         "startDate": record["startDate"],
@@ -258,20 +258,20 @@ def build_FOBusinessUnit(
     return payload
 
 
-def build_FOCompany(record: Dict[str, Any]) -> Dict[str, Any]:
+def build_FOCompany(record: dict[str, Any]) -> dict[str, Any]:  # noqa: N802
     """
     Build POST payload for FOCompany (Legal Entity).
 
     country and currency are REQUIRED and must be replicated from PRD.
     No parent - top of hierarchy.
     """
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "externalCode": record["externalCode"],
         # Copy startDate from PRD so Dev matches source system exactly.
         "startDate": record["startDate"],
         # endDate not insertable - SF sets automatically
         "status": "A",
-        "country": record["country"],    # REQUIRED - raise if missing
+        "country": record["country"],  # REQUIRED - raise if missing
         "currency": record["currency"],  # REQUIRED - raise if missing
     }
 
@@ -311,9 +311,9 @@ _BUILDERS = {
 
 def build_payload(
     entity_type: str,
-    prd_record: Dict[str, Any],
-    parent_codes: Dict[str, str],
-) -> Dict[str, Any]:
+    prd_record: dict[str, Any],
+    parent_codes: dict[str, str],
+) -> dict[str, Any]:
     """
     Construct the POST payload for *entity_type*.
 
@@ -340,7 +340,7 @@ def build_payload(
 
 def extract_parent_codes(
     chain: list,
-) -> Dict[str, str]:
+) -> dict[str, str]:
     """
     From a resolved hierarchy chain [(entity_type, code, record), ...],
     build a dict of {entity_type: externalCode} for all ancestors.
@@ -349,7 +349,7 @@ def extract_parent_codes(
     builders that post nav-property inline objects (e.g. cust_Department for
     SubDepartment) can include the full FO composite key (externalCode + startDate).
     """
-    result: Dict[str, Any] = {}
+    result: dict[str, Any] = {}
     for etype, code, record in chain:
         result[etype] = code
         # Embed startDate for FO entities (composite key field needed in nav objects).

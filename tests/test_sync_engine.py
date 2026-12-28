@@ -8,8 +8,8 @@ import os
 import sys
 import tempfile
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
-from typing import Any, Dict
 
 import openpyxl
 
@@ -20,15 +20,16 @@ if _ROOT not in sys.path:
 
 # Imports below must follow the sys.path bootstrap so the 'src' package
 # is resolvable when this file is run directly.
-from src.sync_engine import (  # noqa: E402
-    sync_objects,
-    config_from_env,
-    _phase1_validate,
-)
 from src.audit_logger import AuditLogger  # noqa: E402
-
+from src.sf_client import SFClientError  # noqa: E402
+from src.sync_engine import (  # noqa: E402
+    _phase1_validate,
+    config_from_env,
+    sync_objects,
+)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
 
 def _make_xlsx(rows: list, tmp_dir: str) -> str:
     """Write a minimal input xlsx to a temp file and return its path."""
@@ -44,8 +45,8 @@ def _make_xlsx(rows: list, tmp_dir: str) -> str:
 
 # ── Phase 1 validation tests ──────────────────────────────────────────────────
 
-class TestPhase1Validate(unittest.TestCase):
 
+class TestPhase1Validate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
 
@@ -95,13 +96,16 @@ class TestPhase1Validate(unittest.TestCase):
 
     def test_all_foundation_types_accepted(self):
         """All 5 OM foundation object types should be accepted as input."""
-        path = _make_xlsx([
-            ("Sub Department", "SUB-001"),
-            ("Department", "DEP-001"),
-            ("Division", "DIV-001"),
-            ("Business Unit", "BU-001"),
-            ("Legal Entity", "LE-001"),
-        ], self.tmp)
+        path = _make_xlsx(
+            [
+                ("Sub Department", "SUB-001"),
+                ("Department", "DEP-001"),
+                ("Division", "DIV-001"),
+                ("Business Unit", "BU-001"),
+                ("Legal Entity", "LE-001"),
+            ],
+            self.tmp,
+        )
         audit = self._audit()
         errors = []
         rows = _phase1_validate(path, audit, errors)
@@ -158,16 +162,16 @@ class TestPhase1Validate(unittest.TestCase):
 
 # ── config_from_env tests ─────────────────────────────────────────────────────
 
-class TestConfigFromEnv(unittest.TestCase):
 
+class TestConfigFromEnv(unittest.TestCase):
     def test_raises_without_urls(self):
         with patch.dict(os.environ, {}, clear=True):
             # Remove SF_SOURCE_URL and SF_TARGET_URL if present
-            env = {k: v for k, v in os.environ.items()
-                   if k not in ("SF_SOURCE_URL", "SF_TARGET_URL")}
-            with patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(ValueError):
-                    config_from_env()
+            env = {
+                k: v for k, v in os.environ.items() if k not in ("SF_SOURCE_URL", "SF_TARGET_URL")
+            }
+            with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+                config_from_env()
 
     def test_reads_env_vars(self):
         env = {
@@ -189,12 +193,12 @@ class TestConfigFromEnv(unittest.TestCase):
 
 # ── sync_objects integration tests (all I/O mocked) ──────────────────────────
 
-class TestSyncObjectsDryRun(unittest.TestCase):
 
+class TestSyncObjectsDryRun(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
 
-    def _prd_record(self, code: str) -> Dict[str, Any]:
+    def _prd_record(self, code: str) -> dict[str, Any]:
         return {
             "externalCode": code,
             "startDate": "/Date(946684800000)/",  # 2000-01-01
@@ -208,7 +212,7 @@ class TestSyncObjectsDryRun(unittest.TestCase):
     @patch("src.sync_engine.GapChecker")
     @patch("src.sync_engine.HierarchyResolver")
     @patch("src.sync_engine.SFClient")
-    def test_dry_run_no_missing_returns_success(self, MockClient, MockResolver, MockGap):
+    def test_dry_run_no_missing_returns_success(self, mock_client, mock_resolver, mock_gap):
         """When all entities exist in Dev, success=0 (nothing to create)."""
         path = _make_xlsx([("Department", "DEP-001")], self.tmp)
 
@@ -218,31 +222,42 @@ class TestSyncObjectsDryRun(unittest.TestCase):
 
         prd_inst = MagicMock()
         dev_inst = MagicMock()
-        MockClient.side_effect = [prd_inst, dev_inst]
+        mock_client.side_effect = [prd_inst, dev_inst]
         prd_inst.get_entity_by_code.return_value = [mock_prd_record]
         prd_inst.base_url = "https://prd.example.com/odata/v2"
         dev_inst.base_url = "https://dev.example.com/odata/v2"
 
         # HierarchyResolver.resolve returns a flat chain with just the dept
         resolver_inst = MagicMock()
-        MockResolver.return_value = resolver_inst
+        mock_resolver.return_value = resolver_inst
         resolver_inst.resolve.return_value = [("Department", "DEP-001", mock_prd_record)]
         resolver_inst.get_cache.return_value = {}
 
         # GapChecker: entity already exists in Dev
-        from src.gap_checker import GapCheckResult, DEV_EXISTS
+        from src.gap_checker import DEV_EXISTS, GapCheckResult
+
         gap_inst = MagicMock()
-        MockGap.return_value = gap_inst
-        existing = GapCheckResult(status=DEV_EXISTS, entity_type="Department",
-                                  entity_set="FODepartment", external_code="DEP-001")
+        mock_gap.return_value = gap_inst
+        existing = GapCheckResult(
+            status=DEV_EXISTS,
+            entity_type="Department",
+            entity_set="FODepartment",
+            external_code="DEP-001",
+        )
         gap_inst.check_chain.return_value = [existing]
         gap_inst.get_results.return_value = {("Department", "DEP-001"): existing}
 
         result = sync_objects(
-            source_config={"base_url": "https://prd.example.com/odata/v2",
-                           "username": "u", "password": "p"},
-            target_config={"base_url": "https://dev.example.com/odata/v2",
-                           "username": "u", "password": "p"},
+            source_config={
+                "base_url": "https://prd.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
+            target_config={
+                "base_url": "https://dev.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
             input_file_path=path,
             dry_run=True,
             output_dir=self.tmp,
@@ -257,10 +272,16 @@ class TestSyncObjectsDryRun(unittest.TestCase):
         path = _make_xlsx([("Division", "DIV-001")], self.tmp)  # invalid type
 
         result = sync_objects(
-            source_config={"base_url": "https://prd.example.com/odata/v2",
-                           "username": "u", "password": "p"},
-            target_config={"base_url": "https://dev.example.com/odata/v2",
-                           "username": "u", "password": "p"},
+            source_config={
+                "base_url": "https://prd.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
+            target_config={
+                "base_url": "https://dev.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
             input_file_path=path,
             dry_run=True,
             output_dir=self.tmp,
@@ -270,10 +291,16 @@ class TestSyncObjectsDryRun(unittest.TestCase):
 
     def test_missing_file_returns_error(self):
         result = sync_objects(
-            source_config={"base_url": "https://prd.example.com/odata/v2",
-                           "username": "u", "password": "p"},
-            target_config={"base_url": "https://dev.example.com/odata/v2",
-                           "username": "u", "password": "p"},
+            source_config={
+                "base_url": "https://prd.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
+            target_config={
+                "base_url": "https://dev.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
             input_file_path="/nonexistent/input.xlsx",
             dry_run=True,
             output_dir=self.tmp,
@@ -281,11 +308,83 @@ class TestSyncObjectsDryRun(unittest.TestCase):
         self.assertIsNotNone(result["error"])
         self.assertIn("not found", result["error"].lower())
 
+    @patch("src.sync_engine.SFClient")
+    def test_reports_missing_basic_password_before_contacting_tenant(self, mock_client):
+        for missing in ("Source", "Target"):
+            with self.subTest(missing=missing):
+                source = {
+                    "base_url": "https://source.example",
+                    "username": "user",
+                    "password": "",
+                    "auth_method": "basic",
+                }
+                target = {**source, "base_url": "https://target.example"}
+                (target if missing == "Source" else source)["password"] = (
+                    "test-password"  # pragma: allowlist secret
+                )
+                result = sync_objects(
+                    source_config=source,
+                    target_config=target,
+                    input_file_path="unused.xlsx",
+                    dry_run=True,
+                    output_dir=self.tmp,
+                )
+                self.assertIn(f"{missing} username and password are required", result["error"])
+                mock_client.return_value.get_entity_by_code.assert_not_called()
+
+    @patch("src.sync_engine.SFClient")
+    def test_reports_source_authentication_failure(self, mock_client):
+        path = _make_xlsx([("Department", "TEST-DEPT")], self.tmp)
+        mock_client.return_value.get_entity_by_code.side_effect = SFClientError(
+            "Unauthorized", status_code=401
+        )
+        source = {
+            "base_url": "https://source.example",
+            "username": "user",
+            "password": "test-password",  # pragma: allowlist secret
+            "auth_method": "basic",
+        }
+        result = sync_objects(
+            source_config=source,
+            target_config={**source, "base_url": "https://target.example"},
+            input_file_path=path,
+            dry_run=True,
+            output_dir=self.tmp,
+        )
+        self.assertIn("Source tenant rejected authentication", result["error"])
+        self.assertIn("HTTP 401", result["error"])
+
+    @patch("src.sync_engine._phase6_upload")
+    @patch("src.sync_engine.SFClient")
+    def test_target_auth_failure_aborts_before_writes(self, clients, upload):
+        source, target = MagicMock(), MagicMock()
+        clients.side_effect = [source, target]
+        source.get_entity_by_code.return_value = [self._prd_record("TEST-DEPT")]
+        target.get_entity_by_code.side_effect = SFClientError("Unauthorized", status_code=401)
+        config = {
+            "username": "user",
+            "password": "test-password",  # pragma: allowlist secret
+            "auth_method": "basic",
+        }
+        result = sync_objects(
+            source_config={**config, "base_url": "https://source.example"},
+            target_config={**config, "base_url": "https://target.example"},
+            input_file_path=_make_xlsx([("Legal Entity", "TEST-DEPT")], self.tmp),
+            dry_run=False,
+            output_dir=self.tmp,
+        )
+        self.assertIn("Target tenant rejected authentication", result["error"])
+        self.assertIn("HTTP 401", result["error"])
+        source.get_entity_by_code.assert_called()
+        target.get_entity_by_code.assert_called()
+        target.post_entity.assert_not_called()
+        upload.assert_not_called()
+
 
 # ── Progress callback test ────────────────────────────────────────────────────
 
-class TestProgressCallback(unittest.TestCase):
 
+class TestProgressCallback(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
 
@@ -298,10 +397,16 @@ class TestProgressCallback(unittest.TestCase):
             calls.append((phase, pct))
 
         sync_objects(
-            source_config={"base_url": "https://prd.example.com/odata/v2",
-                           "username": "u", "password": "p"},
-            target_config={"base_url": "https://dev.example.com/odata/v2",
-                           "username": "u", "password": "p"},
+            source_config={
+                "base_url": "https://prd.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
+            target_config={
+                "base_url": "https://dev.example.com/odata/v2",
+                "username": "u",
+                "password": "p",
+            },
             input_file_path=path,
             dry_run=True,
             output_dir=self.tmp,

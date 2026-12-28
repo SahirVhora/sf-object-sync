@@ -15,16 +15,19 @@ Existing users can keep using sf_object_sync.py unchanged.  To migrate:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import sys
 import traceback
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
 # ── Dotenv (optional) ─────────────────────────────────────────────────────────
 try:
     from dotenv import load_dotenv
+
     load_dotenv()
 except ImportError:
     pass  # python-dotenv not installed - env vars must be set externally
@@ -36,24 +39,32 @@ if _HERE not in sys.path:
 
 # Imports below must follow the sys.path bootstrap so the 'src' package
 # is resolvable when this file is run as a script (python src/sync_engine.py).
-from src.config_loader import load_config  # noqa: E402
-from src.entity_config import UPLOAD_ORDER, INPUT_VALID_TYPES, get_config  # noqa: E402
-from src.sf_client import SFClient, SFClientError  # noqa: E402
-from src.hierarchy_resolver import HierarchyResolver, HierarchyBrokenError, EntityNotFoundError  # noqa: E402
-from src.gap_checker import GapChecker, DEV_MISSING, DEV_EXISTS  # noqa: E402
-from src.payload_builder import build_payload, extract_parent_codes  # noqa: E402
-from src.uploader import Uploader  # noqa: E402
 from src.audit_logger import (  # noqa: E402
+    DRY_RUN_INTEGRITY_FAIL,
+    DRY_RUN_OK,
+    HIERARCHY_BROKEN,
+    PRD_NOT_FOUND,
+    UPLOAD_FAILED,
+    UPLOAD_SUCCESS,
+    VALIDATION_FAILED,
     AuditLogger,
-    VALIDATION_FAILED, PRD_NOT_FOUND, HIERARCHY_BROKEN,
-    DRY_RUN_OK, DRY_RUN_INTEGRITY_FAIL,
-    UPLOAD_SUCCESS, UPLOAD_FAILED,
 )
+from src.config_loader import load_config  # noqa: E402
+from src.entity_config import INPUT_VALID_TYPES, UPLOAD_ORDER, get_config  # noqa: E402
+from src.gap_checker import DEV_EXISTS, DEV_MISSING, GapChecker  # noqa: E402
+from src.hierarchy_resolver import (  # noqa: E402
+    EntityNotFoundError,
+    HierarchyBrokenError,
+    HierarchyResolver,
+)
+from src.payload_builder import build_payload, extract_parent_codes  # noqa: E402
 from src.report_generator import generate_report  # noqa: E402
+from src.sf_client import SFClient, SFClientError  # noqa: E402
+from src.uploader import Uploader  # noqa: E402
 
 logger = logging.getLogger("sync_engine")
 
-ProgressCallback = Optional[Callable[[str, str, int], None]]
+ProgressCallback = Callable[[str, str, int], None] | None
 """Signature: callback(phase_name, message, percent_complete)"""
 
 
@@ -62,13 +73,13 @@ def format_status_label(status_key: str) -> str:
     return " ".join(word.capitalize() for word in status_key.split("_"))
 
 
-def _sf_error_message(exc: "SFClientError") -> str:  # noqa: F821
+def _sf_error_message(exc: SFClientError, environment: str) -> str:  # noqa: F821
     """Return a human-friendly error message from an SFClientError."""
     code = exc.status_code
     if code == 401:
         return (
-            "Authentication failed (HTTP 401 Unauthorized). "
-            "Check your username/password or OAuth credentials in Settings."
+            f"The {environment} tenant rejected authentication (HTTP 401 Unauthorized). "
+            f"Check the {environment} credentials in Settings and use Test Connection."
         )
     if code == 403:
         return (
@@ -82,20 +93,21 @@ def _sf_error_message(exc: "SFClientError") -> str:  # noqa: F821
             f"Verify the OData v2 Base URL is correct. Detail: {exc}"
         )
     if code is not None:
-        return f"Source API returned HTTP {code}. Detail: {exc}"
+        return f"{environment} API returned HTTP {code}. Detail: {exc}"
     # status_code is None → network/connection error after retries
     return (
-        f"Could not connect to the Source environment. "
+        f"Could not connect to the {environment} environment. "
         f"Check the OData Base URL and network access. Detail: {exc}"
     )
 
 
 # ── Logging setup ─────────────────────────────────────────────────────────────
 
+
 def setup_logging(log_level: str, output_dir: str) -> str:
     """Configure root logger with file handler. Returns log file path."""
     os.makedirs(output_dir, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     log_path = os.path.join(output_dir, f"sync_{ts}.log")
 
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
@@ -104,13 +116,14 @@ def setup_logging(log_level: str, output_dir: str) -> str:
 
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setLevel(logging.DEBUG)
-    fh.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s")
-    )
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
     root.addHandler(fh)
 
-    if not any(isinstance(h, logging.StreamHandler) for h in root.handlers
-               if not isinstance(h, logging.FileHandler)):
+    if not any(
+        isinstance(h, logging.StreamHandler)
+        for h in root.handlers
+        if not isinstance(h, logging.FileHandler)
+    ):
         ch = logging.StreamHandler(sys.stdout)
         ch.setLevel(max(numeric_level, logging.INFO))
         ch.setFormatter(logging.Formatter("[%(levelname)s] %(name)s - %(message)s"))
@@ -121,7 +134,8 @@ def setup_logging(log_level: str, output_dir: str) -> str:
 
 # ── Config builders ───────────────────────────────────────────────────────────
 
-def config_from_env() -> Dict[str, Any]:
+
+def config_from_env() -> dict[str, Any]:
     """
     Build a config dict from environment variables (dotenv-compatible).
 
@@ -161,19 +175,26 @@ def config_from_env() -> Dict[str, Any]:
     }
 
 
-def _make_clients(cfg: Dict[str, Any]) -> Tuple[SFClient, SFClient]:
+def _make_clients(cfg: dict[str, Any]) -> tuple[SFClient, SFClient]:
     """Build PRD + Dev SFClient from a config dict."""
-    from src.auth_handler import build_sf_client
+    from src.auth_handler import AuthError, build_sf_client
 
     timeout = cfg["options"].get("request_timeout_sec", 30)
 
-    def make_one(env: str, environment_cfg: Dict[str, Any]) -> SFClient:
+    def make_one(env: str, environment_cfg: dict[str, Any]) -> SFClient:
         auth_method = environment_cfg.get("auth_method") or os.getenv("AUTH_METHOD", "basic")
         if auth_method.lower() == "basic":
+            username = environment_cfg.get("username")
+            password = environment_cfg.get("password")
+            if not username or not password:
+                raise AuthError(
+                    f"{env.title()} username and password are required for Basic Auth. "
+                    "In the web UI, enter them in Settings."
+                )
             return SFClient(
                 environment_cfg["base_url"],
-                environment_cfg.get("username") or "",
-                environment_cfg.get("password") or "",
+                username,
+                password,
                 timeout_sec=timeout,
             )
         return build_sf_client(
@@ -185,7 +206,11 @@ def _make_clients(cfg: Dict[str, Any]) -> Tuple[SFClient, SFClient]:
         )
 
     prd = make_one("source", cfg["prd"])
-    dev = make_one("target", cfg["dev"])
+    try:
+        dev = make_one("target", cfg["dev"])
+    except Exception:
+        prd.close()
+        raise
 
     return prd, dev
 
@@ -194,12 +219,11 @@ def _make_clients(cfg: Dict[str, Any]) -> Tuple[SFClient, SFClient]:
 # These are thin wrappers that add progress_callback support without touching
 # the original sf_object_sync.py logic.
 
+
 def _emit(cb: ProgressCallback, phase: str, msg: str, pct: int) -> None:
     if cb:
-        try:
+        with contextlib.suppress(Exception):
             cb(phase, msg, pct)
-        except Exception:
-            pass
 
 
 def _phase1_validate(input_path: str, audit: AuditLogger, errors: list) -> list:
@@ -245,34 +269,70 @@ def _phase1_validate(input_path: str, audit: AuditLogger, errors: list) -> list:
         if not raw_object and not raw_code:
             continue
 
-        ts = datetime.now(timezone.utc).isoformat()
+        ts = datetime.now(UTC).isoformat()
         clean = raw_object.strip()
-        object_type = next(
-            (vt for vt in INPUT_VALID_TYPES if clean.lower() == vt.lower()), None
-        )
+        object_type = next((vt for vt in INPUT_VALID_TYPES if clean.lower() == vt.lower()), None)
 
         if object_type is None:
-            reason = f"Invalid Object type '{raw_object}'. Must be one of: {sorted(INPUT_VALID_TYPES)}"
-            audit.log(phase="validation", status=VALIDATION_FAILED,
-                      object_type=raw_object, external_code=raw_code, error_message=reason)
-            errors.append({"row_number": row_number, "input_object": raw_object,
-                           "input_code": raw_code, "reason": reason, "timestamp": ts})
+            reason = (
+                f"Invalid Object type '{raw_object}'. Must be one of: {sorted(INPUT_VALID_TYPES)}"
+            )
+            audit.log(
+                phase="validation",
+                status=VALIDATION_FAILED,
+                object_type=raw_object,
+                external_code=raw_code,
+                error_message=reason,
+            )
+            errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": raw_code,
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         if not raw_code:
             reason = "Code is empty"
-            audit.log(phase="validation", status=VALIDATION_FAILED,
-                      object_type=object_type, external_code="", error_message=reason)
-            errors.append({"row_number": row_number, "input_object": raw_object,
-                           "input_code": "", "reason": reason, "timestamp": ts})
+            audit.log(
+                phase="validation",
+                status=VALIDATION_FAILED,
+                object_type=object_type,
+                external_code="",
+                error_message=reason,
+            )
+            errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": "",
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         if not raw_code.replace("-", "").replace("_", "").isalnum():
             reason = f"Code '{raw_code}' contains invalid characters"
-            audit.log(phase="validation", status=VALIDATION_FAILED,
-                      object_type=object_type, external_code=raw_code, error_message=reason)
-            errors.append({"row_number": row_number, "input_object": raw_object,
-                           "input_code": raw_code, "reason": reason, "timestamp": ts})
+            audit.log(
+                phase="validation",
+                status=VALIDATION_FAILED,
+                object_type=object_type,
+                external_code=raw_code,
+                error_message=reason,
+            )
+            errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": raw_code,
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         valid_rows.append({"object_type": object_type, "code": raw_code})
@@ -283,37 +343,50 @@ def _phase1_validate(input_path: str, audit: AuditLogger, errors: list) -> list:
 
 def _phase2_prd_check(valid_rows, prd_client, audit, prd_cache):
     from src.hierarchy_resolver import _select_active_record
+
     confirmed = []
     for row in valid_rows:
         entity_type, code = row["object_type"], row["code"]
         cfg = get_config(entity_type)
         parent_nav = cfg.get("parent_nav")
         try:
-            records = prd_client.get_entity_by_code(
-                cfg["entity_set"], code, expand=parent_nav
-            )
+            records = prd_client.get_entity_by_code(cfg["entity_set"], code, expand=parent_nav)
         except SFClientError as exc:
             # Auth failures and connection errors affect every row - surface them
             # immediately rather than silently treating all rows as PRD_NOT_FOUND.
             if exc.status_code in (401, 403) or exc.status_code is None:
                 raise
-            audit.log(phase="prd_check", status=PRD_NOT_FOUND,
-                      object_type=entity_type, entity_set=cfg["entity_set"],
-                      external_code=code, error_message=str(exc))
+            audit.log(
+                phase="prd_check",
+                status=PRD_NOT_FOUND,
+                object_type=entity_type,
+                entity_set=cfg["entity_set"],
+                external_code=code,
+                error_message=str(exc),
+            )
             continue
 
         if not records:
-            audit.log(phase="prd_check", status=PRD_NOT_FOUND,
-                      object_type=entity_type, entity_set=cfg["entity_set"],
-                      external_code=code, error_message="No records returned from PRD")
+            audit.log(
+                phase="prd_check",
+                status=PRD_NOT_FOUND,
+                object_type=entity_type,
+                entity_set=cfg["entity_set"],
+                external_code=code,
+                error_message="No records returned from PRD",
+            )
             continue
 
         active = _select_active_record(records, entity_type, code)
         if active is None:
-            audit.log(phase="prd_check", status=PRD_NOT_FOUND,
-                      object_type=entity_type, entity_set=cfg["entity_set"],
-                      external_code=code,
-                      error_message="No active (open-ended) record found in PRD")
+            audit.log(
+                phase="prd_check",
+                status=PRD_NOT_FOUND,
+                object_type=entity_type,
+                entity_set=cfg["entity_set"],
+                external_code=code,
+                error_message="No active (open-ended) record found in PRD",
+            )
             continue
 
         prd_cache[(entity_type, code)] = active
@@ -335,15 +408,24 @@ def _phase3_resolve_hierarchies(confirmed_rows, prd_client, audit, prd_cache):
             chain = resolver.resolve(entity_type, code)
             resolved_chains.append(chain)
         except HierarchyBrokenError as exc:
-            audit.log(phase="hierarchy", status=HIERARCHY_BROKEN,
-                      object_type=entity_type, entity_set=cfg["entity_set"],
-                      external_code=code, error_message=str(exc))
+            audit.log(
+                phase="hierarchy",
+                status=HIERARCHY_BROKEN,
+                object_type=entity_type,
+                entity_set=cfg["entity_set"],
+                external_code=code,
+                error_message=str(exc),
+            )
             failed_rows.append(row)
         except EntityNotFoundError as exc:
-            audit.log(phase="hierarchy", status=PRD_NOT_FOUND,
-                      object_type=exc.entity_type,
-                      entity_set=get_config(exc.entity_type)["entity_set"],
-                      external_code=exc.code, error_message=str(exc))
+            audit.log(
+                phase="hierarchy",
+                status=PRD_NOT_FOUND,
+                object_type=exc.entity_type,
+                entity_set=get_config(exc.entity_type)["entity_set"],
+                external_code=exc.code,
+                error_message=str(exc),
+            )
             failed_rows.append(row)
 
     prd_cache.update(resolver.get_cache())
@@ -361,20 +443,25 @@ def _phase4_gap_analysis(resolved_chains, dev_client, audit):
             if key in logged:
                 continue  # already logged from an earlier chain - skip duplicate
             logged.add(key)
-            audit.log(phase="gap_check", status=result.status,
-                      object_type=result.entity_type, entity_set=result.entity_set,
-                      external_code=result.external_code)
+            audit.log(
+                phase="gap_check",
+                status=result.status,
+                object_type=result.entity_type,
+                entity_set=result.entity_set,
+                external_code=result.external_code,
+            )
     return checker, checker.get_results()
 
 
-def _phase5_dry_run(resolved_chains, gap_results, prd_cache, audit, output_dir,
-                    dev_base_url=""):
+def _phase5_dry_run(resolved_chains, gap_results, prd_cache, audit, output_dir, dev_base_url=""):
     import json
+
     lines = [
         "=" * 70,
         "  DRY RUN SUMMARY - sf_object_sync",
-        f"  Generated at: {datetime.now(timezone.utc).isoformat()}",
-        "=" * 70, "",
+        f"  Generated at: {datetime.now(UTC).isoformat()}",
+        "=" * 70,
+        "",
     ]
 
     missing_by_level = {}
@@ -414,11 +501,15 @@ def _phase5_dry_run(resolved_chains, gap_results, prd_cache, audit, output_dir,
             except Exception as exc:
                 payload_str = f"ERROR: {exc}"
                 status = DRY_RUN_INTEGRITY_FAIL
-            audit.log(phase="dry_run", status=status,
-                      object_type=etype, entity_set=get_config(etype)["entity_set"],
-                      external_code=code,
-                      payload_sent=payload if status == DRY_RUN_OK else None,
-                      error_message="" if status == DRY_RUN_OK else payload_str)
+            audit.log(
+                phase="dry_run",
+                status=status,
+                object_type=etype,
+                entity_set=get_config(etype)["entity_set"],
+                external_code=code,
+                payload_sent=payload if status == DRY_RUN_OK else None,
+                error_message="" if status == DRY_RUN_OK else payload_str,
+            )
             lines += [f"   externalCode: {code}", "   Payload:"]
             lines += [f"     {line}" for line in payload_str.splitlines()]
             lines.append("")
@@ -426,7 +517,7 @@ def _phase5_dry_run(resolved_chains, gap_results, prd_cache, audit, output_dir,
     if not missing_by_level:
         lines.append("  All entities already exist in Dev. Nothing to create.")
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     os.makedirs(output_dir, exist_ok=True)
     summary_path = os.path.join(output_dir, f"dry_run_summary_{ts}.txt")
     with open(summary_path, "w", encoding="utf-8") as fh:
@@ -446,12 +537,13 @@ def _phase6_upload(resolved_chains, gap_results, prd_cache, dev_client, audit):
     uploader.run(resolved_chains)
 
 
-def _phase7_report(audit, run_meta, resolved_chains, gap_results, valid_rows,
-                   validation_errors, output_dir):
+def _phase7_report(
+    audit, run_meta, resolved_chains, gap_results, valid_rows, validation_errors, output_dir
+):
     seen: set = set()
     object_detail_rows = []
     for chain in resolved_chains:
-        for etype, code, record in chain:
+        for etype, code, _record in chain:
             if (etype, code) in seen:
                 continue
             seen.add((etype, code))
@@ -459,24 +551,37 @@ def _phase7_report(audit, run_meta, resolved_chains, gap_results, valid_rows,
             gap = gap_results.get((etype, code))
             dev_status = gap.status if gap else "UNKNOWN"
             upload_records = [
-                r for r in audit.all_records()
-                if r.get("external_code") == code and r.get("object_type") == etype
+                r
+                for r in audit.all_records()
+                if r.get("external_code") == code
+                and r.get("object_type") == etype
                 and r.get("phase") == "upload"
             ]
-            upload_status = (upload_records[-1]["status"] if upload_records else
-                             ("DRY_RUN" if run_meta.get("dry_run") else "NOT_PROCESSED"))
+            upload_status = (
+                upload_records[-1]["status"]
+                if upload_records
+                else ("DRY_RUN" if run_meta.get("dry_run") else "NOT_PROCESSED")
+            )
             error = upload_records[-1].get("error_message", "") if upload_records else ""
-            object_detail_rows.append({
-                "input_object": etype, "input_code": code, "level": cfg["level"],
-                "entity_set": cfg["entity_set"], "external_code": code,
-                "prd_status": "FOUND", "dev_status_before": dev_status,
-                "action_taken": "CREATE" if dev_status == DEV_MISSING else "SKIP",
-                "upload_status": upload_status, "error": error,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
+            object_detail_rows.append(
+                {
+                    "input_object": etype,
+                    "input_code": code,
+                    "level": cfg["level"],
+                    "entity_set": cfg["entity_set"],
+                    "external_code": code,
+                    "prd_status": "FOUND",
+                    "dev_status_before": dev_status,
+                    "action_taken": "CREATE" if dev_status == DEV_MISSING else "SKIP",
+                    "upload_status": upload_status,
+                    "error": error,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
 
     return generate_report(
-        output_dir=output_dir, run_meta=run_meta,
+        output_dir=output_dir,
+        run_meta=run_meta,
         audit_records=audit.all_records(),
         object_detail_rows=object_detail_rows,
         validation_errors=validation_errors,
@@ -485,16 +590,17 @@ def _phase7_report(audit, run_meta, resolved_chains, gap_results, valid_rows,
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+
 def sync_objects(
-    source_config: Dict[str, Any],
-    target_config: Dict[str, Any],
+    source_config: dict[str, Any],
+    target_config: dict[str, Any],
     input_file_path: str,
     dry_run: bool = True,
     output_dir: str = "./output",
     log_level: str = "INFO",
     timeout_sec: int = 30,
     progress_callback: ProgressCallback = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Synchronise SuccessFactors OM foundation objects from source to target.
 
@@ -522,7 +628,7 @@ def sync_objects(
     """
     os.makedirs(output_dir, exist_ok=True)
     setup_logging(log_level, output_dir)
-    log_lines: List[str] = []
+    log_lines: list[str] = []
 
     def _log(msg: str) -> None:
         log_lines.append(msg)
@@ -530,18 +636,23 @@ def sync_objects(
 
     assert isinstance(dry_run, bool), f"dry_run must be bool, got {type(dry_run)}"
 
-    result: Dict[str, Any] = {
-        "success": 0, "failure": 0, "skipped": 0,
-        "dry_run": dry_run, "logs": log_lines,
-        "report_path": None, "summary_path": None,
-        "status_counts": {}, "error": None,
+    result: dict[str, Any] = {
+        "success": 0,
+        "failure": 0,
+        "skipped": 0,
+        "dry_run": dry_run,
+        "logs": log_lines,
+        "report_path": None,
+        "summary_path": None,
+        "status_counts": {},
+        "error": None,
     }
 
     _emit(progress_callback, "init", "Starting sync", 0)
     logger.info("=== RUNNING IN %s MODE ===", "DRY RUN" if dry_run else "LIVE")
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(UTC).isoformat()
 
-    full_cfg: Dict[str, Any] = {
+    full_cfg: dict[str, Any] = {
         "prd": source_config,
         "dev": target_config,
         "options": {
@@ -553,12 +664,12 @@ def sync_objects(
         },
     }
 
-    prd_cache: Dict[Tuple, Any] = {}
-    validation_errors: List[Dict] = []
-    resolved_chains: List = []
-    gap_results: Dict = {}
+    prd_cache: dict[tuple, Any] = {}
+    validation_errors: list[dict] = []
+    resolved_chains: list = []
+    gap_results: dict = {}
 
-    run_meta: Dict[str, Any] = {
+    run_meta: dict[str, Any] = {
         "started_at": started_at,
         "input_file": os.path.abspath(input_file_path),
         "dry_run": dry_run,
@@ -574,16 +685,19 @@ def sync_objects(
 
     with AuditLogger(output_dir, dry_run) as audit:
         run_meta["run_id"] = audit.run_id
+        environment = "Source"
 
         try:
             # Phase 1
             _emit(progress_callback, "validation", "Validating input file", 10)
             _log(f"Phase 1 - Validating input: {input_file_path}")
             valid_rows = _phase1_validate(input_file_path, audit, validation_errors)
-            run_meta.update({
-                "total_rows": len(valid_rows) + len(validation_errors),
-                "valid_rows": len(valid_rows),
-            })
+            run_meta.update(
+                {
+                    "total_rows": len(valid_rows) + len(validation_errors),
+                    "valid_rows": len(valid_rows),
+                }
+            )
             _log(f"Phase 1 complete: {len(valid_rows)} valid, {len(validation_errors)} rejected")
 
             if not valid_rows:
@@ -613,6 +727,7 @@ def sync_objects(
                 return result
 
             # Phase 4
+            environment = "Target"
             _emit(progress_callback, "gap_analysis", "Checking Dev for gaps", 55)
             _log("Phase 4 - Dev gap analysis")
             checker, gap_results = _phase4_gap_analysis(resolved_chains, dev_client, audit)
@@ -627,8 +742,12 @@ def sync_objects(
                 _emit(progress_callback, "dry_run", "Building dry-run payloads", 70)
                 _log("Phase 5 - Dry run (no writes)")
                 summary_path, _ = _phase5_dry_run(
-                    resolved_chains, gap_results, prd_cache, audit,
-                    output_dir, dev_base_url=dev_client.base_url,
+                    resolved_chains,
+                    gap_results,
+                    prd_cache,
+                    audit,
+                    output_dir,
+                    dev_base_url=dev_client.base_url,
                 )
                 result["summary_path"] = summary_path
                 result["success"] = missing_count  # "would create"
@@ -639,9 +758,7 @@ def sync_objects(
                 _phase6_upload(resolved_chains, gap_results, prd_cache, dev_client, audit)
 
                 # Count outcomes from audit
-                upload_records = [
-                    r for r in audit.all_records() if r.get("phase") == "upload"
-                ]
+                upload_records = [r for r in audit.all_records() if r.get("phase") == "upload"]
                 result["success"] = sum(
                     1 for r in upload_records if r.get("status") == UPLOAD_SUCCESS
                 )
@@ -650,7 +767,7 @@ def sync_objects(
                 )
 
         except SFClientError as exc:
-            result["error"] = _sf_error_message(exc)
+            result["error"] = _sf_error_message(exc, environment)
             logger.error(result["error"])
         except FileNotFoundError as exc:
             result["error"] = str(exc)
@@ -667,11 +784,13 @@ def sync_objects(
 
         # Phase 7 - report (always attempt, even on partial failure)
         _emit(progress_callback, "report", "Generating Excel report", 90)
-        run_meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+        run_meta["completed_at"] = datetime.now(UTC).isoformat()
         try:
             report_path = _phase7_report(
-                audit=audit, run_meta=run_meta,
-                resolved_chains=resolved_chains, gap_results=gap_results,
+                audit=audit,
+                run_meta=run_meta,
+                resolved_chains=resolved_chains,
+                gap_results=gap_results,
                 valid_rows=valid_rows if "valid_rows" in dir() else [],
                 validation_errors=validation_errors,
                 output_dir=output_dir,
@@ -682,13 +801,11 @@ def sync_objects(
             logger.error("Report generation failed: %s", exc)
 
         # Collect status counts from all audit records
-        raw_counts: Dict[str, int] = {}
+        raw_counts: dict[str, int] = {}
         for rec in audit.all_records():
             s = rec.get("status", "UNKNOWN")
             raw_counts[s] = raw_counts.get(s, 0) + 1
-        result["status_counts"] = {
-            format_status_label(k): v for k, v in raw_counts.items()
-        }
+        result["status_counts"] = {format_status_label(k): v for k, v in raw_counts.items()}
 
     _emit(progress_callback, "done", "Sync complete", 100)
     result["logs"] = log_lines
@@ -696,6 +813,7 @@ def sync_objects(
 
 
 # ── CLI entry point ───────────────────────────────────────────────────────────
+
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -719,20 +837,40 @@ Examples:
   SF_SOURCE_URL=https://prd.example.com/odata/v2 python -m src.sync_engine --file input.xlsx
         """,
     )
-    parser.add_argument("--file", required=True, metavar="PATH",
-                        help="Path to input xlsx (columns: Object, Code)")
-    parser.add_argument("--config", default=None, metavar="PATH",
-                        help="Optional config.yaml (overrides env var credentials)")
-    parser.add_argument("--source-env", default=None, metavar="LABEL",
-                        help="Human label for source env (informational)")
-    parser.add_argument("--target-env", default=None, metavar="LABEL",
-                        help="Human label for target env (informational)")
-    parser.add_argument("--dry-run", action="store_true", default=False,
-                        help="Preview only - no writes to target (default: from env/config)")
-    parser.add_argument("--output-dir", default=None, metavar="DIR",
-                        help="Output directory for logs/reports (default: ./output)")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                        help="Set log level to DEBUG")
+    parser.add_argument(
+        "--file", required=True, metavar="PATH", help="Path to input xlsx (columns: Object, Code)"
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Optional config.yaml (overrides env var credentials)",
+    )
+    parser.add_argument(
+        "--source-env",
+        default=None,
+        metavar="LABEL",
+        help="Human label for source env (informational)",
+    )
+    parser.add_argument(
+        "--target-env",
+        default=None,
+        metavar="LABEL",
+        help="Human label for target env (informational)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview only - no writes to target (default: from env/config)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        metavar="DIR",
+        help="Output directory for logs/reports (default: ./output)",
+    )
+    parser.add_argument("--verbose", "-v", action="store_true", help="Set log level to DEBUG")
     return parser.parse_args()
 
 
@@ -745,12 +883,16 @@ def main() -> int:
         except (FileNotFoundError, ValueError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
-        source_cfg = {"base_url": cfg["prd"]["base_url"],
-                      "username": cfg["prd"]["username"],
-                      "password": cfg["prd"]["password"]}
-        target_cfg = {"base_url": cfg["dev"]["base_url"],
-                      "username": cfg["dev"]["username"],
-                      "password": cfg["dev"]["password"]}
+        source_cfg = {
+            "base_url": cfg["prd"]["base_url"],
+            "username": cfg["prd"]["username"],
+            "password": cfg["prd"]["password"],
+        }
+        target_cfg = {
+            "base_url": cfg["dev"]["base_url"],
+            "username": cfg["dev"]["username"],
+            "password": cfg["dev"]["password"],
+        }
         output_dir = cfg["options"]["output_dir"]
         dry_run = args.dry_run or cfg["options"].get("dry_run", True)
         timeout = cfg["options"].get("request_timeout_sec", 30)

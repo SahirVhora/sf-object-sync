@@ -1,5 +1,7 @@
 # sf-object-sync
 
+[Open the published app](https://sahirvhora.github.io/sf-object-sync/)
+
 Production-grade tool to synchronise SAP SuccessFactors Organisational Management (OM) foundation objects from a **PRD** tenant to a **Dev** (lower) tenant via **OData v2 APIs**.
 
 Available as a **CLI**, **Python library**, and **Flask web UI**.

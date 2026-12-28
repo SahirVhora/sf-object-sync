@@ -24,12 +24,12 @@ from urllib.parse import urlsplit
 from flask import (
     Flask,
     abort,
-    session,
     jsonify,
     redirect,
     render_template,
     request,
     send_file,
+    session,
     url_for,
 )
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -89,7 +89,12 @@ def _csrf_token():
 
 
 app.jinja_env.globals["csrf_token"] = _csrf_token
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
+# Browsers share cookies across ports on the same host.
+app.config.update(
+    SESSION_COOKIE_NAME="sf_object_sync_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Strict",
+)
 
 
 @app.before_request

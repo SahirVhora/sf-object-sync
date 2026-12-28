@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 from io import BytesIO
@@ -32,9 +33,7 @@ def test_connection_api_reports_source_and_target_success():
         "target_password": "target_pass",
     }
 
-    with patch(
-        "web_ui.app._probe_connection", return_value=(True, "Connection successful")
-    ):
+    with patch("web_ui.app._probe_connection", return_value=(True, "Connection successful")):
         response = client.post("/api/test_connection", json=payload)
 
     assert response.status_code == 200
@@ -85,9 +84,8 @@ def test_connection_api_validates_required_urls():
 
 
 def test_settings_script_does_not_persist_sensitive_fields():
-    script = open(
-        os.path.join(_ROOT, "web_ui", "static", "script.js"), encoding="utf-8"
-    ).read()
+    with open(os.path.join(_ROOT, "web_ui", "static", "script.js"), encoding="utf-8") as fh:
+        script = fh.read()
 
     assert "const SENSITIVE_FIELDS" in script
     assert "!SENSITIVE_FIELDS.has(id)" in script
@@ -161,6 +159,26 @@ def test_cross_origin_sync_cannot_use_saved_credentials(monkeypatch):
 def test_missing_csrf_token_is_rejected():
     response = app.test_client().post("/api/test_connection", json={})
     assert response.status_code == 403
+
+
+def test_upload_form_survives_cookie_from_another_local_app():
+    client = app.test_client()
+    base_url = "http://127.0.0.1:5050"
+    page = client.get("/", base_url=base_url)
+    token = re.search(rb'name="csrf_token" value="([^"]+)"', page.data)
+    assert token is not None
+
+    # Browsers share cookies across ports on the same host.
+    client.set_cookie("session", "other-flask-app-session", domain="127.0.0.1")
+    response = client.post(
+        "/process",
+        base_url=base_url,
+        data={"csrf_token": token.group(1).decode(), "dry_run": "on"},
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 400
+    assert b"No file selected." in response.data
 
 
 def test_write_mode_requires_explicit_confirmation(tmp_path):
