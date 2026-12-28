@@ -223,7 +223,7 @@ function loadSettings() {
     toggleAuthFields(method);
   }
 
-  // Show saved indicator in modal
+  // Show saved settings indicator in modal
   const indicator = document.getElementById('settings-saved-indicator');
   if (indicator) indicator.hidden = false;
 
@@ -238,25 +238,13 @@ function updateCredentialsBanner(settings) {
   banner.hidden = !hasUrl;
 }
 
-// ── Populate hidden form fields from localStorage before submission ────────────
+// ── Submit the same settings that Test Connection uses ────────────────────────
 function populateHiddenFields() {
-  const raw = localStorage.getItem(STORAGE_KEY);
-  if (!raw) return;
-
-  let settings;
-  try {
-    settings = JSON.parse(raw);
-  } catch (e) {
-    return;
-  }
-
   Object.entries(FIELD_MAP).forEach(function ([modalId, hiddenId]) {
     const modal = document.getElementById(modalId);
     const hidden = document.getElementById(hiddenId);
-    if (hidden && SENSITIVE_FIELDS.has(modalId) && modal) {
+    if (hidden && modal) {
       hidden.value = modal.value;
-    } else if (hidden && settings[modalId] !== undefined) {
-      hidden.value = settings[modalId];
     }
   });
 }

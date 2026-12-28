@@ -17,32 +17,37 @@ import logging
 import os
 import sys
 import traceback
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import UTC, datetime
+from typing import Any
 
 import openpyxl
-from colorama import Fore, Style, init as colorama_init
+from colorama import Fore, Style
+from colorama import init as colorama_init
 
 # ── Local imports ────────────────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(__file__))
 
-from src.config_loader import load_config
-from src.entity_config import UPLOAD_ORDER, INPUT_VALID_TYPES, get_config
-from src.sf_client import SFClient, SFClientError
-from src.hierarchy_resolver import HierarchyResolver, HierarchyBrokenError, EntityNotFoundError
-from src.gap_checker import GapChecker, DEV_MISSING
-from src.payload_builder import build_payload, extract_parent_codes
-from src.uploader import Uploader
 from src.audit_logger import (
+    DRY_RUN_INTEGRITY_FAIL,
+    DRY_RUN_OK,
+    HIERARCHY_BROKEN,
+    PRD_NOT_FOUND,
+    VALIDATION_FAILED,
     AuditLogger,
-    VALIDATION_FAILED, PRD_NOT_FOUND, HIERARCHY_BROKEN,
-    DRY_RUN_OK, DRY_RUN_INTEGRITY_FAIL,
 )
+from src.config_loader import load_config
+from src.entity_config import INPUT_VALID_TYPES, UPLOAD_ORDER, get_config
+from src.gap_checker import DEV_MISSING, GapChecker
+from src.hierarchy_resolver import EntityNotFoundError, HierarchyBrokenError, HierarchyResolver
+from src.payload_builder import build_payload, extract_parent_codes
 from src.report_generator import generate_report
+from src.sf_client import SFClient, SFClientError
+from src.uploader import Uploader
 
 colorama_init(autoreset=True)
 
 # ── Coloured logging handler ─────────────────────────────────────────────────
+
 
 class ColouredConsoleHandler(logging.StreamHandler):
     LEVEL_COLOURS = {
@@ -61,7 +66,7 @@ class ColouredConsoleHandler(logging.StreamHandler):
 
 def setup_logging(log_level: str, output_dir: str) -> str:
     """Configure root logger with coloured console + file handler."""
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     log_path = os.path.join(output_dir, f"run_{ts}.log")
 
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
@@ -77,9 +82,7 @@ def setup_logging(log_level: str, output_dir: str) -> str:
     # File (plain)
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setLevel(logging.DEBUG)  # always capture everything in file
-    fh.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s")
-    )
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
     root.addHandler(fh)
 
     return log_path
@@ -90,7 +93,8 @@ logger = logging.getLogger("sf_object_sync")
 
 # ── Phase 1: Input Validation ────────────────────────────────────────────────
 
-def _normalise_object_type(raw: str) -> Optional[str]:
+
+def _normalise_object_type(raw: str) -> str | None:
     """Case-insensitive match against INPUT_VALID_TYPES."""
     clean = raw.strip()
     for vtype in INPUT_VALID_TYPES:
@@ -103,7 +107,7 @@ def phase1_validate_input(
     input_path: str,
     audit: AuditLogger,
     validation_errors: list,
-) -> List[Dict[str, str]]:
+) -> list[dict[str, str]]:
     """
     Read input.xlsx and validate each row.
 
@@ -143,7 +147,7 @@ def phase1_validate_input(
         logger.error("Could not find 'Object' or 'Code' column in header row")
         sys.exit(1)
 
-    valid_rows: List[Dict[str, str]] = []
+    valid_rows: list[dict[str, str]] = []
     row_number = 1  # header is row 1
 
     for row in rows_iter:
@@ -157,14 +161,13 @@ def phase1_validate_input(
         if not raw_object and not raw_code:
             continue  # skip blank rows
 
-        ts = datetime.now(timezone.utc).isoformat()
+        ts = datetime.now(UTC).isoformat()
 
         # Validate Object
         object_type = _normalise_object_type(raw_object)
         if object_type is None:
             reason = (
-                f"Invalid Object type '{raw_object}'. "
-                f"Must be one of: {sorted(INPUT_VALID_TYPES)}"
+                f"Invalid Object type '{raw_object}'. Must be one of: {sorted(INPUT_VALID_TYPES)}"
             )
             logger.warning("Row %d: %s", row_number, reason)
             audit.log(
@@ -174,13 +177,15 @@ def phase1_validate_input(
                 external_code=raw_code,
                 error_message=reason,
             )
-            validation_errors.append({
-                "row_number": row_number,
-                "input_object": raw_object,
-                "input_code": raw_code,
-                "reason": reason,
-                "timestamp": ts,
-            })
+            validation_errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": raw_code,
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         # Validate Code
@@ -194,13 +199,15 @@ def phase1_validate_input(
                 external_code="",
                 error_message=reason,
             )
-            validation_errors.append({
-                "row_number": row_number,
-                "input_object": raw_object,
-                "input_code": "",
-                "reason": reason,
-                "timestamp": ts,
-            })
+            validation_errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": "",
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         if not raw_code.replace("-", "").replace("_", "").isalnum():
@@ -213,13 +220,15 @@ def phase1_validate_input(
                 external_code=raw_code,
                 error_message=reason,
             )
-            validation_errors.append({
-                "row_number": row_number,
-                "input_object": raw_object,
-                "input_code": raw_code,
-                "reason": reason,
-                "timestamp": ts,
-            })
+            validation_errors.append(
+                {
+                    "row_number": row_number,
+                    "input_object": raw_object,
+                    "input_code": raw_code,
+                    "reason": reason,
+                    "timestamp": ts,
+                }
+            )
             continue
 
         valid_rows.append({"object_type": object_type, "code": raw_code})
@@ -227,16 +236,16 @@ def phase1_validate_input(
     wb.close()
 
     # Summary table
-    print(f"\n{'─'*60}")
+    print(f"\n{'─' * 60}")
     print("  INPUT VALIDATION SUMMARY")
-    print(f"{'─'*60}")
+    print(f"{'─' * 60}")
     print(f"  Total data rows read   : {row_number - 1}")
     print(f"  Valid rows             : {len(valid_rows)}")
     print(f"  Rejected rows          : {len(validation_errors)}")
     if valid_rows:
         print("\n  Valid rows to process:")
         print(f"  {'#':<5} {'Object Type':<20} {'Code'}")
-        print(f"  {'─'*45}")
+        print(f"  {'─' * 45}")
         for i, row in enumerate(valid_rows, 1):
             print(f"  {i:<5} {row['object_type']:<20} {row['code']}")
     print()
@@ -250,12 +259,13 @@ def phase1_validate_input(
 
 # ── Phase 2: PRD Existence Check ─────────────────────────────────────────────
 
+
 def phase2_prd_check(
-    valid_rows: List[Dict[str, str]],
+    valid_rows: list[dict[str, str]],
     prd_client: SFClient,
     audit: AuditLogger,
-    prd_cache: Dict[Tuple[str, str], Any],
-) -> List[Dict[str, str]]:
+    prd_cache: dict[tuple[str, str], Any],
+) -> list[dict[str, str]]:
     """
     Verify each input row exists in PRD.
 
@@ -263,7 +273,7 @@ def phase2_prd_check(
     Returns list of rows confirmed in PRD.
     """
     logger.info("Phase 2 - PRD existence check (%d rows)", len(valid_rows))
-    confirmed: List[Dict[str, str]] = []
+    confirmed: list[dict[str, str]] = []
 
     from src.hierarchy_resolver import _select_active_record
 
@@ -278,7 +288,9 @@ def phase2_prd_check(
         parent_nav = cfg.get("parent_nav")
         logger.info(
             "PRD check: %s '%s' (%s)%s",
-            entity_type, code, entity_set,
+            entity_type,
+            code,
+            entity_set,
             f" [$expand={parent_nav}]" if parent_nav else "",
         )
 
@@ -335,12 +347,13 @@ def phase2_prd_check(
 
 # ── Phase 3: Hierarchy Traversal ─────────────────────────────────────────────
 
+
 def phase3_resolve_hierarchies(
-    confirmed_rows: List[Dict[str, str]],
+    confirmed_rows: list[dict[str, str]],
     prd_client: SFClient,
     audit: AuditLogger,
-    prd_cache: Dict[Tuple[str, str], Any],
-) -> Tuple[List[List[Tuple[str, str, Dict]]], List[Dict[str, str]]]:
+    prd_cache: dict[tuple[str, str], Any],
+) -> tuple[list[list[tuple[str, str, dict]]], list[dict[str, str]]]:
     """
     Resolve the full parent chain for each confirmed row.
 
@@ -354,8 +367,8 @@ def phase3_resolve_hierarchies(
     for (etype, code), record in list(prd_cache.items()):
         resolver.prime_cache(etype, code, record)
 
-    resolved_chains: List[List[Tuple[str, str, Dict]]] = []
-    failed_rows: List[Dict[str, str]] = []
+    resolved_chains: list[list[tuple[str, str, dict]]] = []
+    failed_rows: list[dict[str, str]] = []
 
     for row in confirmed_rows:
         entity_type = row["object_type"]
@@ -412,11 +425,12 @@ def phase3_resolve_hierarchies(
 
 # ── Phase 4: Dev Gap Analysis ────────────────────────────────────────────────
 
+
 def phase4_gap_analysis(
-    resolved_chains: List[List[Tuple[str, str, Dict]]],
+    resolved_chains: list[list[tuple[str, str, dict]]],
     dev_client: SFClient,
     audit: AuditLogger,
-) -> Tuple[GapChecker, Dict[Tuple[str, str], Any]]:
+) -> tuple[GapChecker, dict[tuple[str, str], Any]]:
     """
     Check all entities in all chains against Dev.
 
@@ -442,10 +456,11 @@ def phase4_gap_analysis(
 
 # ── Phase 5: Dry Run ─────────────────────────────────────────────────────────
 
+
 def phase5_dry_run(
-    resolved_chains: List[List[Tuple[str, str, Dict]]],
-    gap_results: Dict[Tuple[str, str], Any],
-    prd_cache: Dict[Tuple[str, str], Any],
+    resolved_chains: list[list[tuple[str, str, dict]]],
+    gap_results: dict[tuple[str, str], Any],
+    prd_cache: dict[tuple[str, str], Any],
     audit: AuditLogger,
     output_dir: str,
     dev_base_url: str = "",
@@ -457,16 +472,16 @@ def phase5_dry_run(
     """
     logger.info("Phase 5 - DRY RUN (no writes to Dev)")
 
-    lines: List[str] = [
+    lines: list[str] = [
         "=" * 70,
         "  DRY RUN SUMMARY - sf_object_sync",
-        f"  Generated at: {datetime.now(timezone.utc).isoformat()}",
+        f"  Generated at: {datetime.now(UTC).isoformat()}",
         "=" * 70,
         "",
     ]
 
     # Determine upload order: collect all missing entities across all chains
-    missing_by_level: Dict[str, List[Tuple[str, str, Dict]]] = {}
+    missing_by_level: dict[str, list[tuple[str, str, dict]]] = {}
     for chain in resolved_chains:
         for etype, code, record in chain:
             key = (etype, code)
@@ -486,13 +501,17 @@ def phase5_dry_run(
         if etype in missing_by_level:
             cfg = get_config(etype)
             parent_etype = cfg["parent_entity"]
-            if parent_etype and parent_etype in missing_by_level:
-                if parent_etype not in prev_types_seen:
-                    logger.warning(
-                        "Integrity issue: %s is missing but parent %s not yet in order",
-                        etype, parent_etype,
-                    )
-                    integrity_ok = False
+            if (
+                parent_etype
+                and parent_etype in missing_by_level
+                and parent_etype not in prev_types_seen
+            ):
+                logger.warning(
+                    "Integrity issue: %s is missing but parent %s not yet in order",
+                    etype,
+                    parent_etype,
+                )
+                integrity_ok = False
         prev_types_seen.add(etype)
 
     total_missing = sum(len(v) for v in missing_by_level.values())
@@ -513,7 +532,7 @@ def phase5_dry_run(
 
         for _, code, record in entities:
             # Find the chain that contains this entity to get parent codes
-            parent_codes: Dict[str, str] = {}
+            parent_codes: dict[str, str] = {}
             for chain in resolved_chains:
                 for ce, cc, _ in chain:
                     if ce == etype and cc == code:
@@ -562,7 +581,7 @@ def phase5_dry_run(
     summary_text = "\n".join(lines)
     print("\n" + summary_text)
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     summary_path = os.path.join(output_dir, f"dry_run_summary_{ts}.txt")
     with open(summary_path, "w", encoding="utf-8") as fh:
         fh.write(summary_text)
@@ -573,10 +592,11 @@ def phase5_dry_run(
 
 # ── Phase 6: Actual Upload ────────────────────────────────────────────────────
 
+
 def phase6_upload(
-    resolved_chains: List[List[Tuple[str, str, Dict]]],
-    gap_results: Dict[Tuple[str, str], Any],
-    prd_cache: Dict[Tuple[str, str], Any],
+    resolved_chains: list[list[tuple[str, str, dict]]],
+    gap_results: dict[tuple[str, str], Any],
+    prd_cache: dict[tuple[str, str], Any],
     dev_client: SFClient,
     audit: AuditLogger,
 ) -> None:
@@ -588,9 +608,7 @@ def phase6_upload(
     print(Fore.RED + "  Review the gap analysis above before proceeding.")
     print(Fore.RED + "!" * 70 + Style.RESET_ALL)
 
-    missing_count = sum(
-        1 for r in gap_results.values() if r.status == DEV_MISSING
-    )
+    missing_count = sum(1 for r in gap_results.values() if r.status == DEV_MISSING)
     print(f"\n  Entities to be created in Dev: {missing_count}")
     print()
 
@@ -621,25 +639,25 @@ def phase6_upload(
 
 # ── Phase 7: Report generation ────────────────────────────────────────────────
 
+
 def phase7_report(
     audit: AuditLogger,
-    run_meta: Dict[str, Any],
-    resolved_chains: List[List[Tuple[str, str, Dict]]],
-    gap_results: Dict[Tuple[str, str], Any],
-    valid_rows: List[Dict[str, str]],
-    validation_errors: List[Dict],
+    run_meta: dict[str, Any],
+    resolved_chains: list[list[tuple[str, str, dict]]],
+    gap_results: dict[tuple[str, str], Any],
+    valid_rows: list[dict[str, str]],
+    validation_errors: list[dict],
     output_dir: str,
 ) -> str:
     """Build object_detail_rows from chains + gap_results and generate Excel report."""
     logger.info("Phase 7 - Generating Excel report")
 
-
     # Build one row per unique entity processed
     seen: set = set()
-    object_detail_rows: List[Dict] = []
+    object_detail_rows: list[dict] = []
 
     for chain in resolved_chains:
-        for etype, code, record in chain:
+        for etype, code, _record in chain:
             key = (etype, code)
             if key in seen:
                 continue
@@ -651,29 +669,34 @@ def phase7_report(
 
             # Determine upload status from audit records
             upload_records = [
-                r for r in audit.all_records()
+                r
+                for r in audit.all_records()
                 if r.get("external_code") == code
                 and r.get("object_type") == etype
                 and r.get("phase") == "upload"
             ]
-            upload_status = upload_records[-1]["status"] if upload_records else (
-                "DRY_RUN" if run_meta.get("dry_run") else "NOT_PROCESSED"
+            upload_status = (
+                upload_records[-1]["status"]
+                if upload_records
+                else ("DRY_RUN" if run_meta.get("dry_run") else "NOT_PROCESSED")
             )
             error = upload_records[-1].get("error_message", "") if upload_records else ""
 
-            object_detail_rows.append({
-                "input_object": etype,
-                "input_code": code,
-                "level": cfg["level"],
-                "entity_set": cfg["entity_set"],
-                "external_code": code,
-                "prd_status": "FOUND",
-                "dev_status_before": dev_status,
-                "action_taken": "CREATE" if dev_status == DEV_MISSING else "SKIP",
-                "upload_status": upload_status,
-                "error": error,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
+            object_detail_rows.append(
+                {
+                    "input_object": etype,
+                    "input_code": code,
+                    "level": cfg["level"],
+                    "entity_set": cfg["entity_set"],
+                    "external_code": code,
+                    "prd_status": "FOUND",
+                    "dev_status_before": dev_status,
+                    "action_taken": "CREATE" if dev_status == DEV_MISSING else "SKIP",
+                    "upload_status": upload_status,
+                    "error": error,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
 
     report_path = generate_report(
         output_dir=output_dir,
@@ -687,13 +710,11 @@ def phase7_report(
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="sf_object_sync",
-        description=(
-            "Sync SAP SuccessFactors OM foundation objects "
-            "from PRD to Dev via OData v2."
-        ),
+        description=("Sync SAP SuccessFactors OM foundation objects from PRD to Dev via OData v2."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -708,19 +729,28 @@ Examples:
         """,
     )
     parser.add_argument(
-        "--config", required=True, metavar="PATH",
+        "--config",
+        required=True,
+        metavar="PATH",
         help="Path to config.yaml",
     )
     parser.add_argument(
-        "--input", required=True, metavar="PATH",
+        "--input",
+        required=True,
+        metavar="PATH",
         help="Path to input.xlsx (columns: Object, Code)",
     )
     parser.add_argument(
-        "--dry-run", action="store_true", default=False,
+        "--dry-run",
+        action="store_true",
+        default=False,
         help="Force dry-run mode (overrides config setting)",
     )
     parser.add_argument(
-        "--verbose", "-v", action="store_true", default=False,
+        "--verbose",
+        "-v",
+        action="store_true",
+        default=False,
         help="Set log level to DEBUG",
     )
     return parser.parse_args()
@@ -728,7 +758,7 @@ Examples:
 
 def main() -> int:
     args = parse_args()
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(UTC).isoformat()
 
     # ── Load config ──────────────────────────────────────────────────────────
     try:
@@ -755,12 +785,12 @@ def main() -> int:
     timeout = cfg["options"].get("request_timeout_sec", 30)
 
     # ── Shared state ─────────────────────────────────────────────────────────
-    prd_cache: Dict[Tuple[str, str], Any] = {}
-    validation_errors: List[Dict] = []
-    resolved_chains: List[List[Tuple[str, str, Dict]]] = []
-    gap_results: Dict[Tuple[str, str], Any] = {}
+    prd_cache: dict[tuple[str, str], Any] = {}
+    validation_errors: list[dict] = []
+    resolved_chains: list[list[tuple[str, str, dict]]] = []
+    gap_results: dict[tuple[str, str], Any] = {}
 
-    run_meta: Dict[str, Any] = {
+    run_meta: dict[str, Any] = {
         "started_at": started_at,
         "config_file": os.path.abspath(args.config),
         "input_file": os.path.abspath(args.input),
@@ -812,20 +842,20 @@ def main() -> int:
                 return 1
 
             # ── Phase 4 ──────────────────────────────────────────────────────
-            checker, gap_results = phase4_gap_analysis(
-                resolved_chains, dev_client, audit
-            )
+            checker, gap_results = phase4_gap_analysis(resolved_chains, dev_client, audit)
 
             # ── Phase 5 or 6 ─────────────────────────────────────────────────
             if dry_run:
                 phase5_dry_run(
-                    resolved_chains, gap_results, prd_cache, audit, output_dir,
+                    resolved_chains,
+                    gap_results,
+                    prd_cache,
+                    audit,
+                    output_dir,
                     dev_base_url=dev_client.base_url,
                 )
             else:
-                phase6_upload(
-                    resolved_chains, gap_results, prd_cache, dev_client, audit
-                )
+                phase6_upload(resolved_chains, gap_results, prd_cache, dev_client, audit)
 
         except KeyboardInterrupt:
             logger.warning("Interrupted by user")
@@ -839,7 +869,7 @@ def main() -> int:
             dev_client.close()
 
         # ── Phase 7 ──────────────────────────────────────────────────────────
-        run_meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+        run_meta["completed_at"] = datetime.now(UTC).isoformat()
         try:
             report_path = phase7_report(
                 audit=audit,

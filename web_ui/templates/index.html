@@ -160,6 +160,7 @@
         </div><!-- .modal-env-grid -->
 
         <div class="connection-test-panel">
+          <p>Re-enter passwords and other sensitive fields when you open a new sync page.</p>
           <button type="button" id="test-connection-btn" class="btn btn-secondary btn-sm"
                   onclick="testConnection()">
             Test Connection
@@ -170,7 +171,7 @@
 
       <div class="modal-footer">
         <span id="settings-saved-indicator" class="settings-saved-indicator" hidden>
-          &#10003; Credentials saved
+          &#10003; Connection settings saved
         </span>
         <button class="btn btn-secondary btn-sm" onclick="clearSettings()">
           Clear Saved Settings
@@ -204,9 +205,8 @@
     </div>
     {% endif %}
 
-    <!-- Saved credentials status banner -->
     <div id="credentials-banner" class="credentials-banner" hidden>
-      &#10003; Using saved credentials &mdash;
+      &#10003; Using saved connection settings &mdash;
       <button class="link-btn" onclick="openSettings()">Edit in Settings</button>
     </div>
 
@@ -219,7 +219,7 @@
       </div>
 
       <!--
-        Hidden credential fields - populated from localStorage by JS before submit.
+        Hidden credential fields - populated from Settings before submit.
         Falls back to server .env when blank.
       -->
       <form id="sync-form" method="POST" action="{{ url_for('process') }}"

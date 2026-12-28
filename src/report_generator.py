@@ -17,8 +17,8 @@ openpyxl formatting:
 import json
 import logging
 import os
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime
+from typing import Any
 
 import openpyxl
 from openpyxl.styles import (
@@ -30,9 +30,9 @@ from openpyxl.utils import get_column_letter
 
 from .audit_logger import (
     ALL_STATUSES,
-    UPLOAD_SUCCESS,
-    UPLOAD_FAILED,
     DEV_EXISTS,
+    UPLOAD_FAILED,
+    UPLOAD_SUCCESS,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ ROW_STATUS_FILLS = {
 }
 
 
-def _apply_header(ws, row: int, headers: List[str]) -> None:
+def _apply_header(ws, row: int, headers: list[str]) -> None:
     for col, title in enumerate(headers, start=1):
         cell = ws.cell(row=row, column=col, value=title)
         cell.fill = HDR_FILL
@@ -72,7 +72,7 @@ def _auto_fit(ws) -> None:
         ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
 
 
-def _row_fill(status: str) -> Optional[PatternFill]:
+def _row_fill(status: str) -> PatternFill | None:
     return ROW_STATUS_FILLS.get(status)
 
 
@@ -80,7 +80,8 @@ def _row_fill(status: str) -> Optional[PatternFill]:
 # Sheet builders
 # ---------------------------------------------------------------------------
 
-def _build_summary(ws, run_meta: Dict[str, Any], audit_records: List[Dict]) -> None:
+
+def _build_summary(ws, run_meta: dict[str, Any], audit_records: list[dict]) -> None:
     ws.title = "Summary"
     ws.column_dimensions["A"].width = 35
     ws.column_dimensions["B"].width = 50
@@ -106,7 +107,7 @@ def _build_summary(ws, run_meta: Dict[str, Any], audit_records: List[Dict]) -> N
     # Audit records may include the same entity in multiple phases
     # (for example gap_check and upload both log DEV_EXISTS), so raw
     # record counts would inflate summary totals.
-    status_counts: Dict[str, int] = {s: 0 for s in ALL_STATUSES}
+    status_counts: dict[str, int] = dict.fromkeys(ALL_STATUSES, 0)
     seen: set = set()
     for rec in audit_records:
         s = rec.get("status", "")
@@ -128,7 +129,7 @@ def _build_summary(ws, run_meta: Dict[str, Any], audit_records: List[Dict]) -> N
         ws.cell(row=r_idx, column=2, value=value)
 
 
-def _build_object_detail(ws, rows: List[Dict]) -> None:
+def _build_object_detail(ws, rows: list[dict]) -> None:
     ws.title = "Object Detail"
     headers = [
         "Input Object",
@@ -168,7 +169,7 @@ def _build_object_detail(ws, rows: List[Dict]) -> None:
     _auto_fit(ws)
 
 
-def _build_payload_log(ws, audit_records: List[Dict]) -> None:
+def _build_payload_log(ws, audit_records: list[dict]) -> None:
     ws.title = "Payload Log"
     headers = [
         "External Code",
@@ -180,10 +181,7 @@ def _build_payload_log(ws, audit_records: List[Dict]) -> None:
     ]
     _apply_header(ws, 1, headers)
 
-    post_records = [
-        r for r in audit_records
-        if r.get("payload_sent") is not None
-    ]
+    post_records = [r for r in audit_records if r.get("payload_sent") is not None]
 
     for r_idx, rec in enumerate(post_records, start=2):
         payload_str = json.dumps(rec.get("payload_sent", {}))
@@ -191,7 +189,7 @@ def _build_payload_log(ws, audit_records: List[Dict]) -> None:
         values = [
             rec.get("external_code", ""),
             rec.get("entity_set", ""),
-            payload_str[:32767],   # Excel cell limit
+            payload_str[:32767],  # Excel cell limit
             rec.get("http_status", ""),
             response_str[:1000],
             rec.get("timestamp", ""),
@@ -206,7 +204,7 @@ def _build_payload_log(ws, audit_records: List[Dict]) -> None:
     _auto_fit(ws)
 
 
-def _build_validation_errors(ws, validation_errors: List[Dict]) -> None:
+def _build_validation_errors(ws, validation_errors: list[dict]) -> None:
     ws.title = "Validation Errors"
     headers = ["Row #", "Input Object", "Input Code", "Reason", "Timestamp"]
     _apply_header(ws, 1, headers)
@@ -230,12 +228,13 @@ def _build_validation_errors(ws, validation_errors: List[Dict]) -> None:
 # Main entry point
 # ---------------------------------------------------------------------------
 
+
 def generate_report(
     output_dir: str,
-    run_meta: Dict[str, Any],
-    audit_records: List[Dict],
-    object_detail_rows: List[Dict],
-    validation_errors: List[Dict],
+    run_meta: dict[str, Any],
+    audit_records: list[dict],
+    object_detail_rows: list[dict],
+    validation_errors: list[dict],
 ) -> str:
     """
     Generate the 4-sheet Excel report.
@@ -257,7 +256,7 @@ def generate_report(
     _build_payload_log(ws3, audit_records)
     _build_validation_errors(ws4, validation_errors)
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     filename = f"sync_report_{ts}.xlsx"
     path = os.path.join(output_dir, filename)
     for sheet in wb.worksheets:
