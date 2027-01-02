@@ -15,7 +15,6 @@ import os
 import secrets
 import sys
 import threading
-import traceback
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -163,8 +162,7 @@ def _probe_connection(client: SFClient) -> tuple[bool, str]:
     )
     if response.status_code == 200:
         return True, "Connection successful"
-    detail = response.text[:500].strip() or f"HTTP {response.status_code}"
-    return False, f"HTTP {response.status_code}: {detail}"
+    return False, f"HTTP {response.status_code}"
 
 
 def _test_one_connection(env_name: str, auth_method: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -351,8 +349,11 @@ def process():
             status = "done"
             message = "Sync complete."
         except Exception as exc:  # pragma: no cover - defensive thread guard
-            traceback.print_exc()
-            result = {"error": str(exc), "logs": [f"Fatal error: {exc}"]}
+            from sapsf_shared import logging_config
+
+            detail = getattr(logging_config, "redact", str)(str(exc))
+            app.logger.error("Sync failed: %s", type(exc).__name__)
+            result = {"error": detail, "logs": [f"Fatal error: {detail}"]}
             status = "failed"
             message = "Sync failed. Review the error details."
 
