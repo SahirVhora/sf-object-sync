@@ -1,6 +1,6 @@
 -c security-constraints.txt
 # Core dependencies
-sapsf-shared @ git+https://github.com/SahirVhora/sapsf-shared.git@da247058792dd30cfed282fd2001b7aaa5a34ff2
+sapsf-shared @ git+https://github.com/SahirVhora/sapsf-shared.git@0cacbba08eb91bb07f081e0ea139f006628feeeb
 requests==2.34.2
 openpyxl==3.1.5
 flask==3.1.3
