@@ -70,21 +70,9 @@ def setup_logging(log_level: str, output_dir: str) -> str:
     log_path = os.path.join(output_dir, f"run_{ts}.log")
 
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
-    root = logging.getLogger()
-    root.setLevel(numeric_level)
+    from src.run_logging import configure
 
-    # Console (coloured) - always INFO or above; DEBUG goes to file only
-    ch = ColouredConsoleHandler(sys.stdout)
-    ch.setLevel(max(numeric_level, logging.INFO))
-    ch.setFormatter(logging.Formatter("[%(levelname)s] %(name)s - %(message)s"))
-    root.addHandler(ch)
-
-    # File (plain)
-    fh = logging.FileHandler(log_path, encoding="utf-8")
-    fh.setLevel(logging.DEBUG)  # always capture everything in file
-    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
-    root.addHandler(fh)
-
+    configure(numeric_level, log_path, ColouredConsoleHandler)
     return log_path
 
 

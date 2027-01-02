@@ -111,24 +111,9 @@ def setup_logging(log_level: str, output_dir: str) -> str:
     log_path = os.path.join(output_dir, f"sync_{ts}.log")
 
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
-    root = logging.getLogger()
-    root.setLevel(numeric_level)
+    from src.run_logging import configure
 
-    fh = logging.FileHandler(log_path, encoding="utf-8")
-    fh.setLevel(logging.DEBUG)
-    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
-    root.addHandler(fh)
-
-    if not any(
-        isinstance(h, logging.StreamHandler)
-        for h in root.handlers
-        if not isinstance(h, logging.FileHandler)
-    ):
-        ch = logging.StreamHandler(sys.stdout)
-        ch.setLevel(max(numeric_level, logging.INFO))
-        ch.setFormatter(logging.Formatter("[%(levelname)s] %(name)s - %(message)s"))
-        root.addHandler(ch)
-
+    configure(numeric_level, log_path, logging.StreamHandler)
     return log_path
 
 
